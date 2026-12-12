@@ -355,6 +355,7 @@ interface DataContextValue {
   lastDataRefreshAt: string | null;
   refreshData: (options?: { silent?: boolean }) => Promise<void>;
   refreshAccounts: () => Promise<void>;
+  ensureRouteDataLoaded: (route: string, forceServer?: boolean) => Promise<void>;
   selectedProgram: 'Semua' | PaketType;
   setSelectedProgram: (program: 'Semua' | PaketType) => void;
   updateSchoolSettings: (next: SchoolSettings) => Promise<void>;
@@ -2436,17 +2437,75 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [institutionId, tCol, tDoc]);
 
-  // Helper baca sekali (one-time read) dengan dukungan cache IndexedDB & fallback aman saat kuota/jaringan terbatas
+  // TTL cache persisten di localStorage per koleksi agar refresh / buka ulang PWA = 0 server read
+  const STATIC_COLLECTIONS = useMemo(
+    () =>
+      new Set([
+        'school_settings/main',
+        'school_branding/main',
+        'classes',
+        'subjects',
+        'teachers',
+        'assignments',
+        'gallery_photos',
+      ]),
+    []
+  );
+  const loadedCollectionsRef = useRef<Set<string>>(new Set());
+  const activeRouteRef = useRef<string>('dashboard');
+
+  const getColTtlMs = useCallback(
+    (label: string) => {
+      if (STATIC_COLLECTIONS.has(label)) {
+        return 6 * 60 * 60 * 1000; // 6 jam untuk master data statis (classes, subjects, teachers, settings, gallery)
+      }
+      return profile?.role === 'admin' ? 15 * 60 * 1000 : 30 * 60 * 1000; // 15m admin, 30m guru/murid
+    },
+    [STATIC_COLLECTIONS, profile?.role]
+  );
+
+  const getColCacheTsKey = useCallback(
+    (label: string) =>
+      `siakad_col_ts_v2_${institutionId}_${firebaseUser?.uid || 'anon'}_${label}`,
+    [institutionId, firebaseUser?.uid]
+  );
+
+  const isColCacheFresh = useCallback(
+    (label: string): boolean => {
+      try {
+        const ts = Number(localStorage.getItem(getColCacheTsKey(label)) || '0');
+        return Number.isFinite(ts) && ts > 0 && Date.now() - ts < getColTtlMs(label);
+      } catch {
+        return false;
+      }
+    },
+    [getColCacheTsKey, getColTtlMs]
+  );
+
+  const markColCacheFresh = useCallback(
+    (label: string) => {
+      try {
+        localStorage.setItem(getColCacheTsKey(label), String(Date.now()));
+      } catch {
+        // Abaikan error quota localStorage
+      }
+    },
+    [getColCacheTsKey]
+  );
+
+  // Helper baca sekali (one-time read) dengan dukungan cache IndexedDB + TTL persisten (termasuk koleksi kosong!)
   const safeGetDocs = useCallback(
     async <T = DocumentData,>(
       q: Query<T>,
       collectionLabel: string,
       preferCache = false
     ): Promise<QuerySnapshot<T> | null> => {
+      const freshInStorage = preferCache && isColCacheFresh(collectionLabel);
       if (preferCache) {
         try {
           const cached = await getDocsFromCache(q);
-          if (!cached.empty) return cached;
+          // Jika TTL masih fresh, percaya cache BAHKAN jika koleksi kosong (hemat ratusan read!)
+          if (freshInStorage || !cached.empty) return cached;
         } catch {
           // Cache miss -> lanjut baca dari server
         }
@@ -2459,7 +2518,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
       try {
-        return await getDocs(q);
+        const snap = await getDocs(q);
+        markColCacheFresh(collectionLabel);
+        return snap;
       } catch (err) {
         if (isFirestoreQuotaOrNetworkError(err) || isLikelyOfflineError(err)) {
           try {
@@ -2473,7 +2534,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return null;
       }
     },
-    []
+    [isColCacheFresh, markColCacheFresh]
   );
 
   const safeGetDoc = useCallback(
@@ -2482,10 +2543,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       docLabel: string,
       preferCache = false
     ): Promise<DocumentSnapshot<T> | null> => {
+      const freshInStorage = preferCache && isColCacheFresh(docLabel);
       if (preferCache) {
         try {
           const cached = await getDocFromCache(ref);
-          if (cached.exists()) return cached;
+          if (freshInStorage || cached.exists()) return cached;
         } catch {
           // Cache miss -> lanjut baca dari server
         }
@@ -2498,7 +2560,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
       try {
-        return await getDoc(ref);
+        const snap = await getDoc(ref);
+        markColCacheFresh(docLabel);
+        return snap;
       } catch (err) {
         if (isFirestoreQuotaOrNetworkError(err) || isLikelyOfflineError(err)) {
           try {
@@ -2512,7 +2576,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return null;
       }
     },
-    []
+    [isColCacheFresh, markColCacheFresh]
   );
 
   const fetchAccountsOnly = useCallback(
@@ -2612,7 +2676,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const loadAllSessionData = useCallback(
-    async (options?: { forceServer?: boolean; silent?: boolean }) => {
+    async (options?: {
+      forceServer?: boolean;
+      silent?: boolean;
+      onlyCollections?: ReadonlySet<string>;
+    }) => {
       if (
         !authMode ||
         !firebaseUser ||
@@ -2626,20 +2694,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const forceServer = options?.forceServer === true;
       const silent = options?.silent === true;
+      const onlyCollections = options?.onlyCollections;
       const sessionCacheTsKey = `siakad_fs_sync_ts_${institutionId}_${firebaseUser.uid}`;
-      const SESSION_CACHE_WINDOW_MS = 5 * 60 * 1000; // 5 menit: refresh halaman berulang membaca cache IndexedDB (0 server read)
 
-      let preferCache = false;
-      if (!forceServer) {
-        try {
-          const lastTs = Number(sessionStorage.getItem(sessionCacheTsKey) || '0');
-          if (Number.isFinite(lastTs) && Date.now() - lastTs < SESSION_CACHE_WINDOW_MS) {
-            preferCache = true;
-          }
-        } catch {
-          // Abaikan error sessionStorage
-        }
-      }
+      // Selalu preferCache dengan per-collection TTL di localStorage kecuali tombol Refresh ditekan (forceServer)
+      const preferCache = !forceServer;
 
       if (!silent) {
         setIsRefreshingData(true);
@@ -2647,6 +2706,24 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const isStaff = isBootstrappedAdmin || profile?.role === 'kepala_pkbm';
       const role = profile?.role || 'murid';
+
+      // Untuk murid (200+ siswa), muat HANYA 6 koleksi inti saat login awal agar hemat >85% kuota Spark 50.000 read/hari.
+      // Koleksi lainnya (nilai, presensi, kelas online, chat, tugas terkumpul, dll.) dimuat lazy saat menu dibuka.
+      const STUDENT_CORE_ONLY = new Set([
+        'school_settings',
+        'students',
+        'classes',
+        'announcements',
+        'exams',
+        'tasks',
+      ]);
+      const effectiveFilter: ReadonlySet<string> | null = onlyCollections
+        ? onlyCollections
+        : role === 'murid' && !isStaff
+          ? STUDENT_CORE_ONLY
+          : null;
+      const shouldLoad = (colName: string): boolean =>
+        !effectiveFilter || effectiveFilter.has(colName);
 
       const mapExamSnapshotDoc = (d: {
         id: string;
@@ -2791,25 +2868,26 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       try {
-        // 1. Baca school_settings sekali (jika kosong pada instalasi perdana Admin, jalankan seed awal satu kali)
-        const settingsSnap = await safeGetDoc(
-          tDoc('school_settings', 'main'),
-          'school_settings/main',
-          preferCache
-        );
+        // 1. Baca school_settings sekali (lewati saat lazy-load menu spesifik agar hemat read)
+        if (shouldLoad('school_settings')) {
+          const settingsSnap = await safeGetDoc(
+            tDoc('school_settings', 'main'),
+            'school_settings/main',
+            preferCache
+          );
 
-        if (isBootstrappedAdmin && settingsSnap && !settingsSnap.exists() && !seededRef.current) {
-          await seedFirestoreIfEmpty(firebaseUser.uid, profileNameRef.current, false);
-        }
+          if (isBootstrappedAdmin && settingsSnap && !settingsSnap.exists() && !seededRef.current) {
+            await seedFirestoreIfEmpty(firebaseUser.uid, profileNameRef.current, false);
+          }
 
-        const resolvedSettingsSnap =
-          settingsSnap && settingsSnap.exists()
-            ? settingsSnap
-            : isBootstrappedAdmin && !seededRef.current
-              ? await safeGetDoc(tDoc('school_settings', 'main'), 'school_settings/main', false)
-              : settingsSnap;
+          const resolvedSettingsSnap =
+            settingsSnap && settingsSnap.exists()
+              ? settingsSnap
+              : isBootstrappedAdmin && !seededRef.current
+                ? await safeGetDoc(tDoc('school_settings', 'main'), 'school_settings/main', false)
+                : settingsSnap;
 
-        if (resolvedSettingsSnap && resolvedSettingsSnap.exists()) {
+          if (resolvedSettingsSnap && resolvedSettingsSnap.exists()) {
           const d = resolvedSettingsSnap.data();
           const rawSchoolName = typeof d.schoolName === 'string' ? d.schoolName.trim() : '';
           const isDemoSchoolName =
@@ -2949,43 +3027,56 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setSchoolSettings(defaultSchoolSettingsForInst);
           }
         }
+        loadedCollectionsRef.current.add('school_settings');
+        }
 
-        // 2. Bangun query one-time read berbatas limit() untuk seluruh data master & transaksi
-        const classesQ = query(
-          tCol('classes'),
-          where('status', 'in', ['Aktif', 'Arsip']),
-          limit(100)
-        );
-        const subjectsQ = query(
-          tCol('subjects'),
-          where('status', 'in', ['Aktif', 'Arsip']),
-          limit(200)
-        );
-        const announcementsQ = query(
-          tCol('announcements'),
-          where('targetRole', 'in', ['Semua', 'Guru', 'Murid']),
-          limit(50)
-        );
-        const studentsQ =
-          isStaff || role === 'guru'
+        // 2. Bangun query one-time read berbatas limit() — lazy-load untuk murid agar 200+ siswa hemat >85% kuota
+        const classesQ = shouldLoad('classes')
+          ? query(
+              tCol('classes'),
+              where('status', 'in', ['Aktif', 'Arsip']),
+              limit(role === 'murid' ? 30 : 100)
+            )
+          : null;
+        const subjectsQ = shouldLoad('subjects')
+          ? query(
+              tCol('subjects'),
+              where('status', 'in', ['Aktif', 'Arsip']),
+              limit(role === 'murid' ? 100 : 200)
+            )
+          : null;
+        const announcementsQ = shouldLoad('announcements')
+          ? query(
+              tCol('announcements'),
+              where('targetRole', 'in', ['Semua', 'Guru', 'Murid']),
+              limit(role === 'murid' ? 15 : 50)
+            )
+          : null;
+        const studentsQ = shouldLoad('students')
+          ? isStaff || role === 'guru'
             ? query(tCol('students'), limit(500))
-            : query(tCol('students'), where('ownerUid', '==', firebaseUser.uid), limit(10));
-        const teachersQ = isStaff
-          ? query(tCol('teachers'), limit(150))
-          : role === 'guru'
-            ? query(tCol('teachers'), where('ownerUid', '==', firebaseUser.uid), limit(20))
-            : query(
-                tCol('teachers'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
-        const assignmentsQ = query(
-          tCol('assignments'),
-          where('status', 'in', ['Aktif', 'Selesai']),
-          limit(300)
-        );
+            : query(tCol('students'), where('ownerUid', '==', firebaseUser.uid), limit(5))
+          : null;
+        const teachersQ = shouldLoad('teachers')
+          ? isStaff
+            ? query(tCol('teachers'), limit(150))
+            : role === 'guru'
+              ? query(tCol('teachers'), where('ownerUid', '==', firebaseUser.uid), limit(20))
+              : query(
+                  tCol('teachers'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(60)
+                )
+          : null;
+        const assignmentsQ = shouldLoad('assignments')
+          ? query(
+              tCol('assignments'),
+              where('status', 'in', ['Aktif', 'Selesai']),
+              limit(role === 'murid' ? 100 : 300)
+            )
+          : null;
         const teachingDocsQ =
-          role === 'murid'
+          role === 'murid' || !shouldLoad('teaching_documents')
             ? null
             : isStaff
               ? query(tCol('teaching_documents'), limit(100))
@@ -2995,7 +3086,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   limit(100)
                 );
         const issuedDocsQ =
-          role === 'murid'
+          role === 'murid' || !shouldLoad('issued_documents')
             ? null
             : isStaff || role === 'guru'
               ? query(tCol('issued_documents'), limit(100))
@@ -3004,87 +3095,99 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   where('accessUids', 'array-contains', firebaseUser.uid),
                   limit(100)
                 );
-        const adminTuTabsQ = isStaff ? query(tCol('admin_tu_tabs'), limit(50)) : null;
-        const tuArchivesQ = isStaff ? query(tCol('tu_archives'), limit(100)) : null;
+        const adminTuTabsQ =
+          isStaff && shouldLoad('admin_tu_tabs') ? query(tCol('admin_tu_tabs'), limit(50)) : null;
+        const tuArchivesQ =
+          isStaff && shouldLoad('tu_archives') ? query(tCol('tu_archives'), limit(100)) : null;
         const questionBankQ =
-          role === 'murid'
+          role === 'murid' || !shouldLoad('question_bank')
             ? null
             : isStaff
               ? query(tCol('question_bank'), limit(100))
               : query(tCol('question_bank'), where('visibility', '==', 'Sekolah'), limit(100));
 
-        const examsPrimaryQ = isStaff
-          ? query(tCol('exams'), limit(100))
-          : role === 'murid'
-            ? query(tCol('exams'), where('isOnlinePublished', '==', true), limit(100))
-            : query(
-                tCol('exams'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
+        const examsPrimaryQ = shouldLoad('exams')
+          ? isStaff
+            ? query(tCol('exams'), limit(100))
+            : role === 'murid'
+              ? query(tCol('exams'), where('isOnlinePublished', '==', true), limit(30))
+              : query(
+                  tCol('exams'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(100)
+                )
+          : null;
         const examsSecondaryQ =
-          !isStaff && role === 'guru'
+          !isStaff && role === 'guru' && shouldLoad('exams')
             ? query(tCol('exams'), where('isOnlinePublished', '==', true), limit(100))
             : null;
 
-        const submissionsQ = isStaff
-          ? query(tCol('exam_submissions'), limit(100))
-          : role === 'murid'
-            ? query(
-                tCol('exam_submissions'),
-                where('studentUid', '==', firebaseUser.uid),
-                limit(100)
-              )
-            : query(
-                tCol('exam_submissions'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
+        const submissionsQ = shouldLoad('exam_submissions')
+          ? isStaff
+            ? query(tCol('exam_submissions'), limit(100))
+            : role === 'murid'
+              ? query(
+                  tCol('exam_submissions'),
+                  where('studentUid', '==', firebaseUser.uid),
+                  limit(50)
+                )
+              : query(
+                  tCol('exam_submissions'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(100)
+                )
+          : null;
 
-        const attendanceQ = isStaff
-          ? query(tCol('attendance_sessions'), limit(100))
-          : role === 'murid'
-            ? query(
-                tCol('attendance_sessions'),
-                where('studentUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              )
-            : query(
-                tCol('attendance_sessions'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
+        const attendanceQ = shouldLoad('attendance_sessions')
+          ? isStaff
+            ? query(tCol('attendance_sessions'), limit(100))
+            : role === 'murid'
+              ? query(
+                  tCol('attendance_sessions'),
+                  where('studentUids', 'array-contains', firebaseUser.uid),
+                  limit(50)
+                )
+              : query(
+                  tCol('attendance_sessions'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(100)
+                )
+          : null;
 
-        const tasksQ = isStaff
-          ? query(tCol('tasks'), limit(100))
-          : role === 'murid'
-            ? query(
-                tCol('tasks'),
-                where('targetStudentUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              )
-            : query(
-                tCol('tasks'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
+        const tasksQ = shouldLoad('tasks')
+          ? isStaff
+            ? query(tCol('tasks'), limit(100))
+            : role === 'murid'
+              ? query(
+                  tCol('tasks'),
+                  where('targetStudentUids', 'array-contains', firebaseUser.uid),
+                  limit(30)
+                )
+              : query(
+                  tCol('tasks'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(100)
+                )
+          : null;
 
-        const taskSubmissionsQ = isStaff
-          ? query(tCol('task_submissions'), limit(100))
-          : role === 'murid'
-            ? query(
-                tCol('task_submissions'),
-                where('studentUid', '==', firebaseUser.uid),
-                limit(100)
-              )
-            : query(
-                tCol('task_submissions'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
+        const taskSubmissionsQ = shouldLoad('task_submissions')
+          ? isStaff
+            ? query(tCol('task_submissions'), limit(100))
+            : role === 'murid'
+              ? query(
+                  tCol('task_submissions'),
+                  where('studentUid', '==', firebaseUser.uid),
+                  limit(50)
+                )
+              : query(
+                  tCol('task_submissions'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(100)
+                )
+          : null;
 
         const gradeWeightsQ =
-          role === 'murid'
+          role === 'murid' || !shouldLoad('grade_weights')
             ? null
             : isStaff
               ? query(tCol('grade_weights'), limit(100))
@@ -3094,73 +3197,86 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   limit(100)
                 );
 
-        const gradeRecordsQ = isStaff
-          ? query(tCol('grade_records'), limit(100))
-          : role === 'murid'
-            ? query(
-                tCol('grade_records'),
-                where('studentUid', '==', firebaseUser.uid),
-                limit(100)
-              )
-            : query(
-                tCol('grade_records'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(100)
-              );
+        const gradeRecordsQ = shouldLoad('grade_records')
+          ? isStaff
+            ? query(tCol('grade_records'), limit(100))
+            : role === 'murid'
+              ? query(
+                  tCol('grade_records'),
+                  where('studentUid', '==', firebaseUser.uid),
+                  limit(50)
+                )
+              : query(
+                  tCol('grade_records'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(100)
+                )
+          : null;
 
-        const onlineClassesPrimaryQ = isStaff
-          ? query(tCol('online_classes'), limit(50))
-          : query(tCol('online_classes'), where('isPublished', '==', true), limit(50));
+        const onlineClassesPrimaryQ = shouldLoad('online_classes')
+          ? isStaff
+            ? query(tCol('online_classes'), limit(50))
+            : query(tCol('online_classes'), where('isPublished', '==', true), limit(30))
+          : null;
         const onlineClassesOwnQ =
-          !isStaff && role === 'guru'
+          !isStaff && role === 'guru' && shouldLoad('online_classes')
             ? query(tCol('online_classes'), where('ownerUid', '==', firebaseUser.uid), limit(50))
             : null;
 
-        const progressQ =
-          isStaff || role === 'guru'
+        const progressQ = shouldLoad('online_class_progress')
+          ? isStaff || role === 'guru'
             ? query(tCol('online_class_progress'), limit(100))
             : query(
                 tCol('online_class_progress'),
                 where('studentUid', '==', firebaseUser.uid),
-                limit(100)
-              );
-
-        const commentsQ = isStaff
-          ? query(tCol('online_class_comments'), limit(50))
-          : query(
-              tCol('online_class_comments'),
-              where('paket', 'in', ['Paket A', 'Paket B', 'Paket C']),
-              limit(50)
-            );
-
-        const directMsgQ = isStaff
-          ? query(tCol('direct_messages'), limit(100))
-          : query(
-              tCol('direct_messages'),
-              where('participantUids', 'array-contains', firebaseUser.uid),
-              limit(100)
-            );
-
-        const monthlyProgressQ = isStaff
-          ? query(tCol('monthly_progress_logs'), limit(50))
-          : role === 'murid'
-            ? query(
-                tCol('monthly_progress_logs'),
-                where('studentUid', '==', firebaseUser.uid),
                 limit(50)
               )
-            : query(
-                tCol('monthly_progress_logs'),
-                where('accessUids', 'array-contains', firebaseUser.uid),
-                limit(50)
-              );
+          : null;
 
-        const galleryQ = query(
-          tCol('gallery_photos'),
-          where('slotIndex', '>=', 1),
-          where('slotIndex', '<=', 5),
-          limit(5)
-        );
+        const commentsQ = shouldLoad('online_class_comments')
+          ? isStaff
+            ? query(tCol('online_class_comments'), limit(50))
+            : query(
+                tCol('online_class_comments'),
+                where('paket', 'in', ['Paket A', 'Paket B', 'Paket C']),
+                limit(30)
+              )
+          : null;
+
+        const directMsgQ = shouldLoad('direct_messages')
+          ? isStaff
+            ? query(tCol('direct_messages'), limit(100))
+            : query(
+                tCol('direct_messages'),
+                where('participantUids', 'array-contains', firebaseUser.uid),
+                limit(50)
+              )
+          : null;
+
+        const monthlyProgressQ = shouldLoad('monthly_progress_logs')
+          ? isStaff
+            ? query(tCol('monthly_progress_logs'), limit(50))
+            : role === 'murid'
+              ? query(
+                  tCol('monthly_progress_logs'),
+                  where('studentUid', '==', firebaseUser.uid),
+                  limit(30)
+                )
+              : query(
+                  tCol('monthly_progress_logs'),
+                  where('accessUids', 'array-contains', firebaseUser.uid),
+                  limit(50)
+                )
+          : null;
+
+        const galleryQ = shouldLoad('gallery_photos')
+          ? query(
+              tCol('gallery_photos'),
+              where('slotIndex', '>=', 1),
+              where('slotIndex', '<=', 5),
+              limit(5)
+            )
+          : null;
 
         const [
           ,
@@ -3191,34 +3307,44 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           monthlyProgressSnap,
           gallerySnap,
         ] = await Promise.all([
-          fetchAccountsOnly(preferCache),
-          safeGetDocs(classesQ, 'classes', preferCache),
-          safeGetDocs(subjectsQ, 'subjects', preferCache),
-          safeGetDocs(announcementsQ, 'announcements', preferCache),
-          safeGetDocs(studentsQ, 'students', preferCache),
-          safeGetDocs(teachersQ, 'teachers', preferCache),
-          safeGetDocs(assignmentsQ, 'assignments', preferCache),
+          !onlyCollections ? fetchAccountsOnly(preferCache) : Promise.resolve(),
+          classesQ ? safeGetDocs(classesQ, 'classes', preferCache) : Promise.resolve(null),
+          subjectsQ ? safeGetDocs(subjectsQ, 'subjects', preferCache) : Promise.resolve(null),
+          announcementsQ ? safeGetDocs(announcementsQ, 'announcements', preferCache) : Promise.resolve(null),
+          studentsQ ? safeGetDocs(studentsQ, 'students', preferCache) : Promise.resolve(null),
+          teachersQ ? safeGetDocs(teachersQ, 'teachers', preferCache) : Promise.resolve(null),
+          assignmentsQ ? safeGetDocs(assignmentsQ, 'assignments', preferCache) : Promise.resolve(null),
           teachingDocsQ ? safeGetDocs(teachingDocsQ, 'teaching_documents', preferCache) : Promise.resolve(null),
           issuedDocsQ ? safeGetDocs(issuedDocsQ, 'issued_documents', preferCache) : Promise.resolve(null),
           adminTuTabsQ ? safeGetDocs(adminTuTabsQ, 'admin_tu_tabs', preferCache) : Promise.resolve(null),
           tuArchivesQ ? safeGetDocs(tuArchivesQ, 'tu_archives', preferCache) : Promise.resolve(null),
           questionBankQ ? safeGetDocs(questionBankQ, 'question_bank', preferCache) : Promise.resolve(null),
-          safeGetDocs(examsPrimaryQ, 'exams', preferCache),
+          examsPrimaryQ ? safeGetDocs(examsPrimaryQ, 'exams', preferCache) : Promise.resolve(null),
           examsSecondaryQ ? safeGetDocs(examsSecondaryQ, 'exams', preferCache) : Promise.resolve(null),
-          safeGetDocs(submissionsQ, 'exam_submissions', preferCache),
-          safeGetDocs(attendanceQ, 'attendance_sessions', preferCache),
-          safeGetDocs(tasksQ, 'tasks', preferCache),
-          safeGetDocs(taskSubmissionsQ, 'task_submissions', preferCache),
+          submissionsQ ? safeGetDocs(submissionsQ, 'exam_submissions', preferCache) : Promise.resolve(null),
+          attendanceQ ? safeGetDocs(attendanceQ, 'attendance_sessions', preferCache) : Promise.resolve(null),
+          tasksQ ? safeGetDocs(tasksQ, 'tasks', preferCache) : Promise.resolve(null),
+          taskSubmissionsQ ? safeGetDocs(taskSubmissionsQ, 'task_submissions', preferCache) : Promise.resolve(null),
           gradeWeightsQ ? safeGetDocs(gradeWeightsQ, 'grade_weights', preferCache) : Promise.resolve(null),
-          safeGetDocs(gradeRecordsQ, 'grade_records', preferCache),
-          safeGetDocs(onlineClassesPrimaryQ, 'online_classes', preferCache),
+          gradeRecordsQ ? safeGetDocs(gradeRecordsQ, 'grade_records', preferCache) : Promise.resolve(null),
+          onlineClassesPrimaryQ ? safeGetDocs(onlineClassesPrimaryQ, 'online_classes', preferCache) : Promise.resolve(null),
           onlineClassesOwnQ ? safeGetDocs(onlineClassesOwnQ, 'online_classes', preferCache) : Promise.resolve(null),
-          safeGetDocs(progressQ, 'online_class_progress', preferCache),
-          safeGetDocs(commentsQ, 'online_class_comments', preferCache),
-          safeGetDocs(directMsgQ, 'direct_messages', preferCache),
-          safeGetDocs(monthlyProgressQ, 'monthly_progress_logs', preferCache),
-          safeGetDocs(galleryQ, 'gallery_photos', preferCache),
+          progressQ ? safeGetDocs(progressQ, 'online_class_progress', preferCache) : Promise.resolve(null),
+          commentsQ ? safeGetDocs(commentsQ, 'online_class_comments', preferCache) : Promise.resolve(null),
+          directMsgQ ? safeGetDocs(directMsgQ, 'direct_messages', preferCache) : Promise.resolve(null),
+          monthlyProgressQ ? safeGetDocs(monthlyProgressQ, 'monthly_progress_logs', preferCache) : Promise.resolve(null),
+          galleryQ ? safeGetDocs(galleryQ, 'gallery_photos', preferCache) : Promise.resolve(null),
         ]);
+
+        // Tandai koleksi yang sudah dimuat pada sesi ini agar lazy-load tidak memanggil ulang
+        (effectiveFilter ? Array.from(effectiveFilter) : [
+          'classes', 'subjects', 'announcements', 'students', 'teachers', 'assignments',
+          'teaching_documents', 'issued_documents', 'admin_tu_tabs', 'tu_archives',
+          'question_bank', 'exams', 'exam_submissions', 'attendance_sessions',
+          'tasks', 'task_submissions', 'grade_weights', 'grade_records',
+          'online_classes', 'online_class_progress', 'online_class_comments',
+          'direct_messages', 'monthly_progress_logs', 'gallery_photos',
+        ]).forEach((col) => loadedCollectionsRef.current.add(col));
 
         if (classesSnap) {
           setClasses(
@@ -3918,18 +4044,69 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ]
   );
 
+  const ensureRouteDataLoaded = useCallback(
+    async (route: string, forceServer = false) => {
+      activeRouteRef.current = route;
+      if (
+        !authMode ||
+        !firebaseUser ||
+        profile?.status !== 'Aktif' ||
+        isBootstrappedAdmin ||
+        profile?.role !== 'murid'
+      ) {
+        return;
+      }
+
+      const routeMap: Record<string, string[]> = {
+        dashboard: ['school_settings', 'students', 'classes', 'announcements', 'exams', 'tasks'],
+        'online-exams': ['exams', 'exam_submissions', 'subjects'],
+        tasks: ['tasks', 'task_submissions', 'subjects'],
+        attendance: ['attendance_sessions', 'subjects'],
+        grades: ['grade_records', 'subjects', 'teachers', 'exam_submissions', 'task_submissions'],
+        'online-classes': [
+          'online_classes',
+          'online_class_progress',
+          'online_class_comments',
+          'subjects',
+          'teachers',
+        ],
+        chat: ['direct_messages', 'teachers', 'assignments'],
+        'monthly-report': ['monthly_progress_logs', 'subjects', 'teachers'],
+        classes: ['classes', 'subjects', 'teachers', 'assignments'],
+        subjects: ['subjects', 'teachers', 'assignments'],
+      };
+
+      const needed = routeMap[route] || [];
+      const missing = forceServer
+        ? needed
+        : needed.filter((col) => !loadedCollectionsRef.current.has(col));
+      if (missing.length === 0) return;
+
+      await loadAllSessionData({
+        forceServer,
+        silent: true,
+        onlyCollections: new Set(missing),
+      });
+    },
+    [authMode, firebaseUser, profile?.status, profile?.role, isBootstrappedAdmin, loadAllSessionData]
+  );
+
   const refreshData = useCallback(
     async (options?: { silent?: boolean }) => {
+      loadedCollectionsRef.current.clear();
       await loadAllSessionData({ forceServer: true, silent: options?.silent });
+      if (profile?.role === 'murid' && !isBootstrappedAdmin && activeRouteRef.current) {
+        await ensureRouteDataLoaded(activeRouteRef.current, true);
+      }
     },
-    [loadAllSessionData]
+    [loadAllSessionData, ensureRouteDataLoaded, profile?.role, isBootstrappedAdmin]
   );
 
   const refreshAccounts = useCallback(async () => {
     await fetchAccountsOnly(false);
   }, [fetchAccountsOnly]);
 
-  // Muat seluruh data sesi SEKALI saat login / berganti lembaga (stabil, tanpa real-time listener & bebas infinite loop)
+  // Muat data sesi SEKALI saat login / berganti lembaga (hemat kuota: lazy-load untuk murid + TTL persisten)
   useEffect(() => {
     if (
       !authMode ||
@@ -3938,6 +4115,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (profile.institutionId && profile.institutionId !== institutionId)
     ) {
       loadedSessionKeyRef.current = '';
+      loadedCollectionsRef.current.clear();
       setAccounts([]);
       setLoading(false);
       return;
@@ -3948,8 +4126,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
     loadedSessionKeyRef.current = sessionKey;
+    loadedCollectionsRef.current.clear();
     setLoading(true);
-    void loadAllSessionData({ forceServer: false, silent: true });
+    void loadAllSessionData({ forceServer: false, silent: true }).then(() => {
+      if (profile.role === 'murid' && !isBootstrappedAdmin && activeRouteRef.current) {
+        void ensureRouteDataLoaded(activeRouteRef.current);
+      }
+    });
   }, [
     authMode,
     firebaseUser,
@@ -3959,6 +4142,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     institutionId,
     isBootstrappedAdmin,
     loadAllSessionData,
+    ensureRouteDataLoaded,
   ]);
 
   // Helper to generate safe Firestore doc IDs matching ^[a-zA-Z0-9_\-]+$
@@ -10043,6 +10227,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         lastDataRefreshAt,
         refreshData,
         refreshAccounts,
+        ensureRouteDataLoaded,
         selectedProgram,
         setSelectedProgram,
         updateSchoolSettings,

@@ -101,6 +101,70 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 const THROTTLE_STORAGE_KEY = 'siakad_login_throttle_v1';
+const SETUP_INIT_CACHE_PREFIX = 'siakad_setup_init_v2_';
+const ACCOUNT_LOOKUP_CACHE_PREFIX = 'siakad_lookup_cache_v1_';
+const USER_PROFILE_CACHE_PREFIX = 'siakad_profile_cache_v1_';
+const USER_PROFILE_CACHE_TTL_MS = 60 * 60 * 1000; // 60 menit hemat read users/{uid} saat reload
+
+function isSetupInitCached(instId: InstitutionId): boolean {
+  try {
+    return localStorage.getItem(`${SETUP_INIT_CACHE_PREFIX}${instId}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSetupInitCached(instId: InstitutionId): void {
+  try {
+    localStorage.setItem(`${SETUP_INIT_CACHE_PREFIX}${instId}`, '1');
+  } catch {
+    // Ignore
+  }
+}
+
+function readCachedLookupEmail(instId: InstitutionId, cleanUsername: string): string | null {
+  try {
+    const val = localStorage.getItem(`${ACCOUNT_LOOKUP_CACHE_PREFIX}${instId}_${cleanUsername}`);
+    return val && val.includes('@') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedLookupEmail(
+  instId: InstitutionId,
+  cleanUsername: string,
+  internalEmail: string
+): void {
+  try {
+    localStorage.setItem(`${ACCOUNT_LOOKUP_CACHE_PREFIX}${instId}_${cleanUsername}`, internalEmail);
+  } catch {
+    // Ignore
+  }
+}
+
+function readCachedProfile(uid: string): { profile: UserProfile; ts: number } | null {
+  try {
+    const raw = localStorage.getItem(`${USER_PROFILE_CACHE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { profile?: UserProfile; ts?: number };
+    if (!parsed.profile || typeof parsed.ts !== 'number') return null;
+    return { profile: parsed.profile, ts: parsed.ts };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProfile(profile: UserProfile): void {
+  try {
+    localStorage.setItem(
+      `${USER_PROFILE_CACHE_PREFIX}${profile.uid}`,
+      JSON.stringify({ profile, ts: Date.now() })
+    );
+  } catch {
+    // Ignore
+  }
+}
 
 function readThrottle(): ThrottleState {
   try {
@@ -260,12 +324,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const setupDocId = INSTITUTION_CONFIGS[targetInst].setupDocId;
       const setupDocRef = doc(db, 'system_config', setupDocId);
 
-      // 1. Jika browser sudah pernah memastikan adminInitialized === true di cache lokal IndexedDB,
-      // gunakan cache agar tidak menyedot kuota read server berulang kali saat refresh.
+      // 1. Jika browser sudah pernah memastikan adminInitialized === true di localStorage/IndexedDB,
+      // gunakan cache agar tidak menyedot kuota read server berulang kali saat 200+ siswa buka login.
       if (!forceServer) {
+        if (isSetupInitCached(targetInst)) {
+          return 'initialized';
+        }
         try {
           const cachedSnap = await getDocFromCache(setupDocRef);
           if (cachedSnap.exists() && cachedSnap.data()?.adminInitialized === true) {
+            markSetupInitCached(targetInst);
             return 'initialized';
           }
         } catch {
@@ -283,6 +351,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const serverSnap = await getDocFromServer(setupDocRef);
         if (serverSnap.exists() && serverSnap.data()?.adminInitialized === true) {
+          markSetupInitCached(targetInst);
           return 'initialized';
         }
         return 'not_initialized';
@@ -380,6 +449,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const firstTry: InstitutionId = inferredFromEmail || activeInstitutionRef.current;
         const secondTry: InstitutionId = getOtherInstitutionId(firstTry);
 
+        const cachedEntry = readCachedProfile(user.uid);
+        if (
+          cachedEntry &&
+          cachedEntry.profile.status === 'Aktif' &&
+          Date.now() - cachedEntry.ts < USER_PROFILE_CACHE_TTL_MS
+        ) {
+          const cachedInst = cachedEntry.profile.institutionId || firstTry;
+          activeInstitutionRef.current = cachedInst;
+          setInstitutionIdState(cachedInst);
+          setStoredInstitutionId(cachedInst);
+          setProfile(cachedEntry.profile);
+          setAuthMode('firebase');
+          setLoading(false);
+          return;
+        }
+
         let resolvedInstitution: InstitutionId | null = null;
         let resolvedData: Record<string, unknown> | null = null;
 
@@ -398,6 +483,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         if (!resolvedInstitution || !resolvedData) {
+          if (cachedEntry && cachedEntry.profile.status === 'Aktif') {
+            const cachedInst = cachedEntry.profile.institutionId || firstTry;
+            activeInstitutionRef.current = cachedInst;
+            setInstitutionIdState(cachedInst);
+            setStoredInstitutionId(cachedInst);
+            setProfile(cachedEntry.profile);
+            setAuthMode('firebase');
+            setLoading(false);
+            return;
+          }
           await signOut(auth).catch(() => {});
           setProfile(null);
           setAuthMode(null);
@@ -420,6 +515,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           resolvedInstitution
         );
 
+        writeCachedProfile(loadedProfile);
         activeInstitutionRef.current = resolvedInstitution;
         setInstitutionIdState(resolvedInstitution);
         setStoredInstitutionId(resolvedInstitution);
@@ -637,26 +733,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const lookupSnap = await getDoc(
-        tenantDoc(db, targetInst, 'account_lookups', cleanUsername)
-      );
-      if (!lookupSnap.exists()) {
-        const { waitSeconds } = recordFailedAttempt();
-        if (waitSeconds > 0) setCooldownSeconds(waitSeconds);
-        return {
-          ok: false,
-          cooldownSeconds: waitSeconds,
-          error:
-            waitSeconds > 0
-              ? `Username atau password salah untuk ${targetConfig.name}. Terlalu banyak percobaan gagal, tunggu ${waitSeconds} detik.`
-              : `Username atau password salah untuk ${targetConfig.name}. Pastikan Anda memilih portal lembaga yang sesuai.`,
-        };
-      }
+      let internalEmail = readCachedLookupEmail(targetInst, cleanUsername) || '';
+      let pendingUidFromLookup = '';
+      if (!internalEmail) {
+        const lookupSnap = await getDoc(
+          tenantDoc(db, targetInst, 'account_lookups', cleanUsername)
+        );
+        if (!lookupSnap.exists()) {
+          const { waitSeconds } = recordFailedAttempt();
+          if (waitSeconds > 0) setCooldownSeconds(waitSeconds);
+          return {
+            ok: false,
+            cooldownSeconds: waitSeconds,
+            error:
+              waitSeconds > 0
+                ? `Username atau password salah untuk ${targetConfig.name}. Terlalu banyak percobaan gagal, tunggu ${waitSeconds} detik.`
+                : `Username atau password salah untuk ${targetConfig.name}. Pastikan Anda memilih portal lembaga yang sesuai.`,
+          };
+        }
 
-      const lookupData = lookupSnap.data();
-      const internalEmail = String(lookupData?.internalEmail || '');
-      const pendingUidFromLookup =
-        typeof lookupData?.pendingUid === 'string' ? lookupData.pendingUid.trim() : '';
+        const lookupData = lookupSnap.data();
+        internalEmail = String(lookupData?.internalEmail || '');
+        pendingUidFromLookup =
+          typeof lookupData?.pendingUid === 'string' ? lookupData.pendingUid.trim() : '';
+        if (internalEmail && !pendingUidFromLookup) {
+          writeCachedLookupEmail(targetInst, cleanUsername, internalEmail);
+        }
+      }
       if (!internalEmail) {
         const { waitSeconds } = recordFailedAttempt();
         if (waitSeconds > 0) setCooldownSeconds(waitSeconds);
@@ -842,6 +945,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         targetInst
       );
 
+      writeCachedLookupEmail(targetInst, cleanUsername, internalEmail);
+      writeCachedProfile(loadedProfile);
+      markSetupInitCached(targetInst);
       clearThrottle();
       setCooldownSeconds(0);
 
