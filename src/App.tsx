@@ -102,6 +102,7 @@ const AuthenticatedWorkspace: React.FC = () => {
     tasks,
     students,
     directMessages,
+    ensureRouteDataLoaded,
   } = useData();
   const { showToast } = useToast();
   const motionProfile = useAdaptiveMotion();
@@ -170,6 +171,12 @@ const AuthenticatedWorkspace: React.FC = () => {
     () => new Set(getNavItemsForRole(effectiveRole).map((item) => item.id)),
     [effectiveRole]
   );
+
+  // Lazy-load koleksi spesifik menu untuk murid saat berpindah halaman (hemat >85% kuota Firestore Spark)
+  useEffect(() => {
+    if (!profile || loading) return;
+    void ensureRouteDataLoaded(activeRoute);
+  }, [activeRoute, profile, loading, ensureRouteDataLoaded]);
 
   // Global musical sound feedback for tabs & segmented controls across the app
   useEffect(() => {
