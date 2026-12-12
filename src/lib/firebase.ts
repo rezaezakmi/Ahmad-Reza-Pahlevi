@@ -6,10 +6,7 @@ import {
   setPersistence,
 } from 'firebase/auth';
 import {
-  doc,
-  enableNetwork,
   Firestore,
-  getDocFromServer,
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
@@ -186,50 +183,7 @@ export async function testConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
-
-  const probe = async () => {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  };
-
-  try {
-    await probe();
-    return true;
-  } catch (error) {
-    const code = (error as { code?: string })?.code || '';
-    const msg = error instanceof Error ? error.message : String(error || '');
-    const lower = msg.toLowerCase();
-
-    if (code === 'resource-exhausted' || lower.includes('quota')) {
-      console.warn(
-        'Kuota harian pembacaan database Firestore (paket gratis) telah tercapai dan akan reset otomatis besok.'
-      );
-      return false;
-    }
-
-    if (lower.includes('the client is offline')) {
-      try {
-        await enableNetwork(db).catch(() => {});
-        await new Promise((resolve) => setTimeout(resolve, 1800));
-        await probe();
-        return true;
-      } catch (retryError) {
-        const retryMsg =
-          retryError instanceof Error ? retryError.message : String(retryError || '');
-        if (
-          typeof navigator !== 'undefined' &&
-          navigator.onLine !== false &&
-          retryMsg.toLowerCase().includes('the client is offline')
-        ) {
-          console.warn(
-            'Koneksi Firestore sedang tidak dapat dijangkau (offline atau menunggu pemulihan jaringan).'
-          );
-        }
-        return false;
-      }
-    }
-
-    return true;
-  }
+  return true;
 }
 
-void testConnection();
+// Dinonaktifkan agar tidak membakar 1 server read (getDocFromServer) setiap kali halaman dibuka.
