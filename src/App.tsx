@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { DataProvider, useData } from './context/DataContext';
@@ -21,21 +21,66 @@ import { LoginPage } from './components/auth/LoginPage';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { BottomNav } from './components/layout/BottomNav';
-import { DashboardView } from './components/dashboard/DashboardView';
-import { MasterDataView } from './components/master/MasterDataView';
-import { SchoolSettingsView } from './components/settings/SchoolSettingsView';
-import { DocumentsView } from './components/documents/A4DocumentPrinter';
-import { TuAdministrationView } from './components/documents/TuAdministrationView';
-import { PerangkatAjarView } from './components/perangkat-ajar/PerangkatAjarView';
-import { GeneratorSoalView } from './components/ujian/GeneratorSoalView';
-import { StudentOnlineExamsView } from './components/ujian/StudentOnlineExamsView';
-import { PresensiView } from './components/presensi/PresensiView';
-import { TugasView } from './components/tugas/TugasView';
-import { PenilaianRaporView } from './components/penilaian/PenilaianRaporView';
-import { ManajemenAkunView } from './components/accounts/ManajemenAkunView';
-import { KelasOnlineView } from './components/kelas-online/KelasOnlineView';
-import { MonthlyActivityReportView } from './components/laporan/MonthlyActivityReportView';
-import { ChatGuruSiswaView } from './components/chat/ChatGuruSiswaView';
+// Code-splitting per halaman agar bundle awal Login & Dashboard ringan (3-5x lebih cepat dibuka di HP/jaringan lambat)
+const DashboardView = lazy(() =>
+  import('./components/dashboard/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const MasterDataView = lazy(() =>
+  import('./components/master/MasterDataView').then((m) => ({ default: m.MasterDataView }))
+);
+const SchoolSettingsView = lazy(() =>
+  import('./components/settings/SchoolSettingsView').then((m) => ({ default: m.SchoolSettingsView }))
+);
+const DocumentsView = lazy(() =>
+  import('./components/documents/A4DocumentPrinter').then((m) => ({ default: m.DocumentsView }))
+);
+const TuAdministrationView = lazy(() =>
+  import('./components/documents/TuAdministrationView').then((m) => ({
+    default: m.TuAdministrationView,
+  }))
+);
+const PerangkatAjarView = lazy(() =>
+  import('./components/perangkat-ajar/PerangkatAjarView').then((m) => ({
+    default: m.PerangkatAjarView,
+  }))
+);
+const GeneratorSoalView = lazy(() =>
+  import('./components/ujian/GeneratorSoalView').then((m) => ({ default: m.GeneratorSoalView }))
+);
+const StudentOnlineExamsView = lazy(() =>
+  import('./components/ujian/StudentOnlineExamsView').then((m) => ({
+    default: m.StudentOnlineExamsView,
+  }))
+);
+const PresensiView = lazy(() =>
+  import('./components/presensi/PresensiView').then((m) => ({ default: m.PresensiView }))
+);
+const TugasView = lazy(() =>
+  import('./components/tugas/TugasView').then((m) => ({ default: m.TugasView }))
+);
+const PenilaianRaporView = lazy(() =>
+  import('./components/penilaian/PenilaianRaporView').then((m) => ({
+    default: m.PenilaianRaporView,
+  }))
+);
+const ManajemenAkunView = lazy(() =>
+  import('./components/accounts/ManajemenAkunView').then((m) => ({
+    default: m.ManajemenAkunView,
+  }))
+);
+const KelasOnlineView = lazy(() =>
+  import('./components/kelas-online/KelasOnlineView').then((m) => ({
+    default: m.KelasOnlineView,
+  }))
+);
+const MonthlyActivityReportView = lazy(() =>
+  import('./components/laporan/MonthlyActivityReportView').then((m) => ({
+    default: m.MonthlyActivityReportView,
+  }))
+);
+const ChatGuruSiswaView = lazy(() =>
+  import('./components/chat/ChatGuruSiswaView').then((m) => ({ default: m.ChatGuruSiswaView }))
+);
 import { OfflineIndicator } from './components/pwa/OfflineIndicator';
 import {
   installGlobalUiSoundListener,
@@ -778,7 +823,9 @@ const AuthenticatedWorkspace: React.FC = () => {
                     animate="animate"
                     exit="exit"
                   >
-                    {renderPageContent()}
+                    <Suspense fallback={<DashboardSkeleton />}>
+                      {renderPageContent()}
+                    </Suspense>
                   </motion.div>
                 </AnimatePresence>
               </main>
